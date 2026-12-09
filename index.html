@@ -1,0 +1,820 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Интерактивный 3D-глобус Земли</title>
+<style>
+  /* ===== Базовая разметка страницы ===== */
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    overflow: hidden;
+    background-color: #000005;
+    font-family: 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
+    color: #eaf2ff;
+  }
+  /* Звёздное небо: канвас-текстура генерируется в JS и подставляется фоном */
+  #stars-vignette {
+    position: fixed; inset: 0;
+    pointer-events: none;
+    background: radial-gradient(ellipse at center, rgba(0,0,0,0) 35%, rgba(0,0,8,0.75) 100%);
+  }
+  canvas.webgl { position: fixed; inset: 0; display: block; touch-action: none; }
+
+  /* ===== Подсказка при наведении на страну ===== */
+  #tooltip {
+    position: fixed;
+    z-index: 20;
+    pointer-events: none;
+    max-width: 280px;
+    padding: 10px 14px;
+    background: rgba(10, 18, 38, 0.88);
+    border: 1px solid rgba(120, 180, 255, 0.35);
+    border-radius: 10px;
+    backdrop-filter: blur(6px);
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+    font-size: 14px;
+    line-height: 1.45;
+    opacity: 0;
+    transition: opacity 0.15s ease;
+  }
+  #tooltip.visible { opacity: 1; }
+  #tooltip .tt-name { font-size: 16px; font-weight: 700; color: #9fd0ff; margin-bottom: 2px; }
+  #tooltip .tt-row span { color: #8fa8c8; }
+
+  /* ===== Информационная панель страны ===== */
+  #panel {
+    position: fixed;
+    top: 20px; right: 20px;
+    z-index: 30;
+    width: 340px;
+    max-height: calc(100% - 40px);
+    overflow-y: auto;
+    padding: 22px;
+    background: rgba(10, 18, 38, 0.92);
+    border: 1px solid rgba(120, 180, 255, 0.3);
+    border-radius: 16px;
+    backdrop-filter: blur(10px);
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.6);
+    transform: translateX(30px);
+    opacity: 0;
+    pointer-events: none;
+    transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.35s ease;
+  }
+  #panel.open { transform: translateX(0); opacity: 1; pointer-events: auto; }
+  #panel-close {
+    position: absolute; top: 12px; right: 12px;
+    width: 32px; height: 32px;
+    border: none; border-radius: 8px;
+    background: rgba(255, 255, 255, 0.08);
+    color: #cfe2ff; font-size: 20px; line-height: 1;
+    cursor: pointer;
+  }
+  #panel-close:hover { background: rgba(255, 255, 255, 0.18); }
+  #panel-flag {
+    display: block;
+    width: 96px; height: auto;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    margin-bottom: 12px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+  }
+  #panel-name { font-size: 22px; font-weight: 700; color: #bfdcff; margin-bottom: 4px; }
+  #panel-official { font-size: 12.5px; color: #8fa8c8; margin-bottom: 14px; }
+  .fact { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid rgba(120, 180, 255, 0.14); font-size: 14px; }
+  .fact dt { color: #8fa8c8; white-space: nowrap; }
+  .fact dd { text-align: right; color: #eaf2ff; }
+
+  /* ===== Загрузочный экран ===== */
+  #loader {
+    position: fixed; inset: 0;
+    z-index: 50;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    gap: 18px;
+    background: rgba(0, 0, 6, 0.94);
+    transition: opacity 0.5s ease;
+  }
+  #loader.hidden { opacity: 0; pointer-events: none; }
+  .spinner {
+    width: 52px; height: 52px;
+    border: 4px solid rgba(120, 180, 255, 0.15);
+    border-top-color: #6fb2ff;
+    border-radius: 50%;
+    animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #loader-text { font-size: 15px; color: #9fb8d8; letter-spacing: 0.4px; }
+
+  /* ===== Подсказка по управлению ===== */
+  #hint {
+    position: fixed;
+    left: 20px; bottom: 18px;
+    z-index: 10;
+    font-size: 12.5px;
+    color: rgba(180, 205, 235, 0.65);
+    pointer-events: none;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+  }
+
+  /* ===== Адаптивность: на телефонах панель становится нижним листом ===== */
+  @media (max-width: 640px) {
+    #panel {
+      top: auto; bottom: 0; right: 0; left: 0;
+      width: 100%;
+      max-height: 62%;
+      border-radius: 18px 18px 0 0;
+      transform: translateY(40px);
+    }
+    #panel.open { transform: translateY(0); }
+    #hint { display: none; }
+    #tooltip { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<div id="stars-vignette"></div>
+
+<!-- Подсказка при наведении -->
+<div id="tooltip">
+  <div class="tt-name"></div>
+  <div class="tt-row tt-capital"><span>Столица:</span> <b class="v"></b></div>
+  <div class="tt-row tt-area"><span>Площадь:</span> <b class="v"></b></div>
+</div>
+
+<!-- Информационная панель -->
+<aside id="panel">
+  <button id="panel-close" title="Закрыть">✕</button>
+  <img id="panel-flag" alt="Флаг страны">
+  <h2 id="panel-name"></h2>
+  <div id="panel-official"></div>
+  <dl>
+    <div class="fact"><dt>Столица</dt><dd id="f-capital">—</dd></div>
+    <div class="fact"><dt>Население</dt><dd id="f-population">—</dd></div>
+    <div class="fact"><dt>Языки</dt><dd id="f-languages">—</dd></div>
+    <div class="fact"><dt>Площадь</dt><dd id="f-area">—</dd></div>
+  </dl>
+</aside>
+
+<!-- Экран загрузки -->
+<div id="loader">
+  <div class="spinner"></div>
+  <div id="loader-text">Загрузка глобуса…</div>
+</div>
+
+<!-- Подсказка по управлению -->
+<div id="hint">Вращение — мышь / палец &nbsp;•&nbsp; Зум — колесо / щипок &nbsp;•&nbsp; Клик по стране — справка</div>
+
+<!-- Three.js подключается через CDN как ES-модуль -->
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+/* =====================================================================
+   КОНСТАНТЫ И ИСТОЧНИКИ ДАННЫХ (публичные CDN, без ключей)
+   ===================================================================== */
+const RADIUS = 1;                                     // радиус глобуса в мировых единицах
+const GEO_URL = 'https://raw.githubusercontent.com/johan/world.geo.json/master/countries.geo.json';
+const FACTS_URL = 'https://raw.githubusercontent.com/mledoze/countries/master/countries.json';
+const POPULATION_URL = 'https://raw.githubusercontent.com/samayo/country-json/master/src/country-by-population.json';
+const EARTH_MAP_URL = 'https://unpkg.com/three-globe@2.31.0/example/img/earth-blue-marble.jpg';
+const EARTH_BUMP_URL = 'https://unpkg.com/three-globe@2.31.0/example/img/earth-topology.png';
+
+/* Разночтения названий между датасетами (mledoze/johan -> samayo) */
+const NAME_ALIASES = {
+  'dr congo': 'The Democratic Republic of Congo',
+  'dem. rep. congo': 'The Democratic Republic of Congo',
+  'timor-leste': 'East Timor',
+  'côte d\'ivoire': 'Ivory Coast',
+  'ivory coast': 'Ivory Coast',
+  'czechia': 'Czech Republic',
+  'vatican city': 'Holy See (Vatican City State)',
+  'micronesia': 'Micronesia, Federated States of',
+  'fiji': 'Fiji Islands',
+  'são tomé and príncipe': 'Sao Tome and Principe',
+  'türkiye': 'Turkey',
+  'myanmar': 'Myanmar',
+  'north macedonia': 'North Macedonia',
+  'macedonia': 'North Macedonia',
+  'united states of america': 'United States',
+  'bosnia and herz.': 'Bosnia and Herzegovina',
+  'central african rep.': 'Central African Republic',
+  'dominican rep.': 'Dominican Republic',
+  'eq. guinea': 'Equatorial Guinea',
+  'solomon is.': 'Solomon Islands',
+  'w. sahara': 'Western Sahara',
+  's. sudan': 'South Sudan',
+  'fr. s. antarctic lands': 'French Southern territories',
+  'korea': 'South Korea',
+  'dem. rep. korea': 'North Korea'
+};
+
+/* =====================================================================
+   СОСТОЯНИЕ ПРИЛОЖЕНИЯ
+   ===================================================================== */
+const countries = [];        // обработанные фичи GeoJSON
+const factsByCode = {};      // ISO3 -> { nameRu, official, capital, area, languages, cca2 }
+const populationByName = {}; // нормализованное название -> население
+const labels = [];           // спрайты-подписи стран
+let hovered = null;          // страна под курсором
+let selected = null;         // выбранная кликом страна
+let lastInteraction = 0;     // время последнего взаимодействия (для автовращения)
+
+/* =====================================================================
+   СЦЕНА, КАМЕРА, РЕНДЕРЕР, УПРАВЛЕНИЕ
+   ===================================================================== */
+const scene = new THREE.Scene();
+
+const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 100);
+camera.position.copy(latLonToVector3(25, 15, 3.1)); // стартуем над Европой/Африкой
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.setClearColor(0x000000, 0);
+renderer.domElement.classList.add('webgl');
+document.body.appendChild(renderer.domElement);
+
+/* OrbitControls: вращение мышью/тачем, зум колесом и щипком, инерция */
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.enablePan = false;
+controls.minDistance = 1.35;
+controls.maxDistance = 6;
+controls.rotateSpeed = 0.55;
+controls.autoRotateSpeed = 0.45;
+controls.addEventListener('start', () => { lastInteraction = performance.now(); });
+
+/* Освещение: солнце + мягкая подсветка ночной стороны */
+scene.add(new THREE.AmbientLight(0x8899bb, 0.45));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+sun.position.set(5, 3, 5);
+scene.add(sun);
+
+/* =====================================================================
+   ЗВЁЗДНЫЙ ФОН (генерируем текстуру и ставим фоном страницы)
+   ===================================================================== */
+(function makeStarsBackground() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 512;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#000005';
+  ctx.fillRect(0, 0, 512, 512);
+  for (let i = 0; i < 240; i++) {
+    const x = Math.random() * 512, y = Math.random() * 512;
+    const r = Math.random() * 1.2 + 0.2;
+    ctx.fillStyle = `rgba(255,255,255,${(Math.random() * 0.7 + 0.25).toFixed(2)})`;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  document.body.style.backgroundImage = `url(${c.toDataURL()})`;
+})();
+
+/* =====================================================================
+   ЗЕМЛЯ: сфера с текстурой NASA Blue Marble
+   ===================================================================== */
+const textureLoader = new THREE.TextureLoader();
+const earthMaterial = new THREE.MeshPhongMaterial({
+  color: 0xffffff,
+  specular: 0x1a2a3a,
+  shininess: 10
+});
+textureLoader.load(EARTH_MAP_URL, tex => {
+  tex.colorSpace = THREE.SRGBColorSpace;
+  earthMaterial.map = tex;
+  earthMaterial.needsUpdate = true;
+});
+textureLoader.load(EARTH_BUMP_URL, tex => {
+  earthMaterial.bumpMap = tex;
+  earthMaterial.bumpScale = 0.05;
+  earthMaterial.needsUpdate = true;
+});
+const earth = new THREE.Mesh(new THREE.SphereGeometry(RADIUS, 96, 96), earthMaterial);
+scene.add(earth);
+
+/* =====================================================================
+   АТМОСФЕРНОЕ СВЕЧЕНИЕ по краю глобуса (фресnel-шейдер)
+   ===================================================================== */
+const atmosphere = new THREE.Mesh(
+  new THREE.SphereGeometry(RADIUS * 1.15, 64, 64),
+  new THREE.ShaderMaterial({
+    vertexShader: /* glsl */`
+      varying vec3 vNormal;
+      void main() {
+        vNormal = normalize(normalMatrix * normal);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: /* glsl */`
+      varying vec3 vNormal;
+      void main() {
+        float intensity = pow(0.72 - dot(vNormal, vec3(0.0, 0.0, 1.0)), 3.5);
+        gl_FragColor = vec4(0.35, 0.6, 1.0, 1.0) * intensity;
+      }`,
+    blending: THREE.AdditiveBlending,
+    side: THREE.BackSide,
+    transparent: true,
+    depthWrite: false
+  })
+);
+scene.add(atmosphere);
+
+/* =====================================================================
+   ПОЛИТИЧЕСКИЙ СЛОЙ: рисуем GeoJSON в equirectangular-канвасы
+   и накладываем их текстурами на сферы чуть большего радиуса
+   ===================================================================== */
+const OVERLAY_W = 4096, OVERLAY_H = 2048;   // базовый слой (границы + заливка)
+const HILITE_W = 2048, HILITE_H = 1024;     // слой подсветки (перерисовывается)
+
+const baseCanvas = document.createElement('canvas');
+baseCanvas.width = OVERLAY_W; baseCanvas.height = OVERLAY_H;
+const baseCtx = baseCanvas.getContext('2d');
+const baseTexture = new THREE.CanvasTexture(baseCanvas);
+baseTexture.colorSpace = THREE.SRGBColorSpace;
+baseTexture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+
+const hiliteCanvas = document.createElement('canvas');
+hiliteCanvas.width = HILITE_W; hiliteCanvas.height = HILITE_H;
+const hiliteCtx = hiliteCanvas.getContext('2d');
+const hiliteTexture = new THREE.CanvasTexture(hiliteCanvas);
+hiliteTexture.colorSpace = THREE.SRGBColorSpace;
+
+/* Полупрозрачная заливка стран + светлые линии границ */
+const overlaySphere = new THREE.Mesh(
+  new THREE.SphereGeometry(RADIUS * 1.002, 96, 96),
+  new THREE.MeshBasicMaterial({ map: baseTexture, transparent: true, depthWrite: false })
+);
+scene.add(overlaySphere);
+
+/* Слой подсветки: только наведённая/выбранная страна */
+const hiliteSphere = new THREE.Mesh(
+  new THREE.SphereGeometry(RADIUS * 1.004, 96, 96),
+  new THREE.MeshBasicMaterial({ map: hiliteTexture, transparent: true, depthWrite: false })
+);
+scene.add(hiliteSphere);
+
+/* --- Геометрические помощники -------------------------------------- */
+
+// Перевод широты/долготы в точку на сфере (совпадает с UV-развёрткой сферы three.js)
+function latLonToVector3(lat, lon, r) {
+  const phi = (90 - lat) * Math.PI / 180;
+  const theta = (lon + 180) * Math.PI / 180;
+  return new THREE.Vector3(
+    -r * Math.sin(phi) * Math.cos(theta),
+     r * Math.cos(phi),
+     r * Math.sin(phi) * Math.sin(theta)
+  );
+}
+
+// Обратно: точку на сфере в широту/долготу
+function vector3ToLatLon(v) {
+  const r = v.length();
+  const lat = 90 - Math.acos(THREE.MathUtils.clamp(v.y / r, -1, 1)) * 180 / Math.PI;
+  let lon = Math.atan2(v.z, -v.x) * 180 / Math.PI - 180;
+  if (lon < -180) lon += 360;
+  if (lon > 180) lon -= 360;
+  return { lat, lon };
+}
+
+// Рисование одного кольца полилинии в equirectangular-координатах канваса
+function traceRing(ctx, ring, w, h) {
+  for (let i = 0; i < ring.length; i++) {
+    const x = (ring[i][0] + 180) / 360 * w;
+    const y = (90 - ring[i][1]) / 180 * h;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+}
+
+// Рисование страны (все полигоны, заливка по правилу even-odd с учётом дыр)
+function drawCountry(ctx, feature, fill, stroke, lineWidth, w, h) {
+  ctx.beginPath();
+  for (const part of feature.userData.parts) {
+    for (const ring of part.rings) traceRing(ctx, ring, w, h);
+  }
+  ctx.fillStyle = fill;
+  ctx.fill('evenodd');
+  if (stroke) {
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = lineWidth;
+    ctx.stroke();
+  }
+}
+
+// Центроид кольца (формула шнурования) — точка привязки подписи
+function ringCentroid(ring) {
+  let a = 0, cx = 0, cy = 0;
+  for (let i = 0; i < ring.length - 1; i++) {
+    const f = ring[i][0] * ring[i + 1][1] - ring[i + 1][0] * ring[i][1];
+    a += f;
+    cx += (ring[i][0] + ring[i + 1][0]) * f;
+    cy += (ring[i][1] + ring[i + 1][1]) * f;
+  }
+  if (Math.abs(a) < 1e-9) return ring[0];
+  return [cx / (3 * a), cy / (3 * a)];
+}
+
+// Проверка «точка в кольце» (луч к бесконечности по оси X)
+function pointInRing(lon, lat, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][0], yi = ring[i][1];
+    const xj = ring[j][0], yj = ring[j][1];
+    if (((yi > lat) !== (yj > lat)) && (lon < (xj - xi) * (lat - yi) / (yj - yi) + xi)) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+// Поиск страны по координатам: even-odd по всем кольцам всех полигонов
+function findCountryAt(lat, lon) {
+  for (const c of countries) {
+    for (const part of c.userData.parts) {
+      if (lon < part.minX || lon > part.maxX || lat < part.minY || lat > part.maxY) continue;
+      let inside = false;
+      for (const ring of part.rings) {
+        if (pointInRing(lon, lat, ring)) inside = !inside;
+      }
+      if (inside) return c;
+    }
+  }
+  return null;
+}
+
+/* =====================================================================
+   ПОДПИСИ СТРАН: спрайты, всегда развёрнутые к камере.
+   Размер шрифта пропорционален sqrt(площади): крупные страны — крупнее.
+   ===================================================================== */
+function makeLabelSprite(text, areaKm2) {
+  const fontSize = 44;
+  const c = document.createElement('canvas');
+  const ctx = c.getContext('2d');
+  ctx.font = `600 ${fontSize}px 'Segoe UI', Arial, sans-serif`;
+  const pad = 14;
+  c.width = Math.ceil(ctx.measureText(text).width) + pad * 2;
+  c.height = fontSize + pad * 2;
+  ctx.font = `600 ${fontSize}px 'Segoe UI', Arial, sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.shadowColor = 'rgba(0, 0, 20, 0.95)';
+  ctx.shadowBlur = 8;
+  ctx.shadowOffsetX = 1;
+  ctx.shadowOffsetY = 1;
+  ctx.fillStyle = '#f2f8ff';
+  ctx.fillText(text, c.width / 2, c.height / 2);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: tex, transparent: true, depthWrite: false, depthTest: false
+  }));
+  sprite.renderOrder = 10;
+
+  // Базовый размер: высота надписи в мировых единицах
+  const baseScale = THREE.MathUtils.clamp(Math.sqrt(areaKm2) * 0.00007, 0.02, 0.13);
+  return { sprite, baseScale, aspect: c.width / c.height };
+}
+
+/* =====================================================================
+   ЗАГРУЗКА И ПОДГОТОВКА ДАННЫХ
+   ===================================================================== */
+async function fetchJSON(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+  return res.json();
+}
+
+// Население: прямое совпадение названий либо по таблице алиасов
+function lookupPopulation(name) {
+  const key = (name || '').toLowerCase();
+  return populationByName[key] ?? populationByName[NAME_ALIASES[key]] ?? null;
+}
+
+function loadData() {
+  return Promise.allSettled([fetchJSON(GEO_URL), fetchJSON(FACTS_URL), fetchJSON(POPULATION_URL)])
+    .then(([geoRes, factsRes, popRes]) => {
+      if (geoRes.status !== 'fulfilled') throw geoRes.reason;
+
+      // Справочник стран: русские названия, столицы, площади, языки, ISO2 для флагов
+      if (factsRes.status === 'fulfilled') {
+        for (const f of factsRes.value) {
+          factsByCode[f.cca3] = {
+            nameRu: f.translations?.rus?.common || null,
+            official: f.name?.official || '',
+            capital: f.capital?.[0] || null,
+            area: f.area || null,
+            languages: Object.values(f.languages || {}).join(', ') || null,
+            cca2: f.cca2 || null
+          };
+        }
+      }
+
+      // Население по названиям (нормализуем ключи)
+      if (popRes.status === 'fulfilled') {
+        for (const row of popRes.value) {
+          populationByName[row.country.toLowerCase()] = row.population;
+        }
+      }
+
+      buildCountries(geoRes.value);
+      buildOverlay();
+      buildLabels();
+    });
+}
+
+// Предобработка GeoJSON: полигоны, bbox-ы для быстрого hit-test, центроиды
+function buildCountries(geo) {
+  for (const feature of geo.features) {
+    if (!feature.geometry) continue;
+    const geom = feature.geometry;
+    const polys = geom.type === 'Polygon' ? [geom.coordinates]
+                : geom.type === 'MultiPolygon' ? geom.coordinates : [];
+    if (!polys.length) continue;
+
+    const parts = polys.map(rings => {
+      let minX = 180, maxX = -180, minY = 90, maxY = -90;
+      for (const [lon, lat] of rings[0]) {
+        if (lon < minX) minX = lon;
+        if (lon > maxX) maxX = lon;
+        if (lat < minY) minY = lat;
+        if (lat > maxY) maxY = lat;
+      }
+      return { rings, minX, maxX, minY, maxY };
+    });
+
+    // Центроид самого крупного полигона — якорь подписи
+    let best = parts[0], bestArea = -1;
+    for (const p of parts) {
+      const a = (p.maxX - p.minX) * (p.maxY - p.minY);
+      if (a > bestArea) { bestArea = a; best = p; }
+    }
+    const [clon, clat] = ringCentroid(best.rings[0]);
+
+    const code = feature.id || '';
+    const facts = factsByCode[code] || {};
+    feature.userData = {
+      code,
+      parts,
+      centroid: { lat: clat, lon: clon },
+      name: facts.nameRu || feature.properties?.name || 'Неизвестная страна',
+      capital: facts.capital,
+      area: facts.area,
+      languages: facts.languages,
+      official: facts.official,
+      cca2: facts.cca2,
+      population: lookupPopulation(facts.nameRu || feature.properties?.name)
+    };
+    countries.push(feature);
+  }
+}
+
+// Отрисовка политического слоя: заливка + границы всех стран
+function buildOverlay() {
+  baseCtx.clearRect(0, 0, OVERLAY_W, OVERLAY_H);
+  for (const c of countries) {
+    drawCountry(baseCtx, c, 'rgba(96, 168, 255, 0.14)', 'rgba(150, 205, 255, 0.55)', 1.4, OVERLAY_W, OVERLAY_H);
+  }
+  baseTexture.needsUpdate = true;
+}
+
+// Перерисовка слоя подсветки (наведение — янтарный, выбор — голубой)
+function redrawHighlight() {
+  hiliteCtx.clearRect(0, 0, HILITE_W, HILITE_H);
+  if (selected && selected !== hovered) {
+    drawCountry(hiliteCtx, selected, 'rgba(80, 190, 255, 0.34)', 'rgba(140, 225, 255, 0.95)', 2.5, HILITE_W, HILITE_H);
+  }
+  if (hovered) {
+    drawCountry(hiliteCtx, hovered, 'rgba(255, 200, 70, 0.30)', 'rgba(255, 225, 130, 0.95)', 2.5, HILITE_W, HILITE_H);
+  }
+  hiliteTexture.needsUpdate = true;
+}
+
+// Создание спрайтов-подписей (только для стран с площадью, чтобы масштаб был осмысленным)
+function buildLabels() {
+  for (const c of countries) {
+    if (!c.userData.area) continue;
+    const { sprite, baseScale, aspect } = makeLabelSprite(c.userData.name, c.userData.area);
+    const pos = latLonToVector3(c.userData.centroid.lat, c.userData.centroid.lon, RADIUS * 1.012);
+    sprite.position.copy(pos);
+    sprite.userData = { baseScale, aspect, dir: pos.clone().normalize(), country: c };
+    scene.add(sprite);
+    labels.push(sprite);
+  }
+}
+
+/* =====================================================================
+   ИНТЕРАКТИВНОСТЬ: наведение, клик, твин камеры, автовращение
+   ===================================================================== */
+const raycaster = new THREE.Raycaster();
+const pointerNDC = new THREE.Vector2();
+const tooltip = document.getElementById('tooltip');
+
+// Луч из камеры под курсором -> точка на глобусе -> широта/долгота -> страна
+function pickCountry(clientX, clientY) {
+  pointerNDC.set((clientX / innerWidth) * 2 - 1, -(clientY / innerHeight) * 2 + 1);
+  raycaster.setFromCamera(pointerNDC, camera);
+  const hit = raycaster.intersectObject(earth, false)[0];
+  if (!hit) return null;
+  const { lat, lon } = vector3ToLatLon(hit.point);
+  return findCountryAt(lat, lon);
+}
+
+// Обновление подсказки у курсора
+function updateTooltip(feature, x, y) {
+  if (!feature) {
+    tooltip.classList.remove('visible');
+    return;
+  }
+  tooltip.querySelector('.tt-name').textContent = feature.userData.name;
+  tooltip.querySelector('.tt-capital .v').textContent = feature.userData.capital || '—';
+  tooltip.querySelector('.tt-area .v').textContent =
+    feature.userData.area ? `${Math.round(feature.userData.area).toLocaleString('ru-RU')} км²` : '—';
+  tooltip.classList.add('visible');
+  const tw = tooltip.offsetWidth, th = tooltip.offsetHeight;
+  tooltip.style.left = `${Math.min(x + 14, innerWidth - tw - 10)}px`;
+  tooltip.style.top = `${Math.min(y + 14, innerHeight - th - 10)}px`;
+}
+
+/* Твин камеры: плавный поворот к центру выбранной страны (slerp направлений) */
+const camTween = { active: false, t: 0, duration: 1.25, fromDir: null, toDir: null, fromDist: 0, toDist: 0 };
+const easeInOutCubic = t => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+
+function flyTo(centroid) {
+  camTween.active = true;
+  camTween.t = 0;
+  camTween.fromDir = camera.position.clone().normalize();
+  camTween.toDir = latLonToVector3(centroid.lat, centroid.lon, 1).normalize();
+  camTween.fromDist = camera.position.length();
+  camTween.toDist = THREE.MathUtils.clamp(camTween.fromDist, 1.9, 2.7);
+  controls.enabled = false;
+}
+
+function updateCamTween(dt) {
+  if (!camTween.active) return;
+  camTween.t = Math.min(1, camTween.t + dt / camTween.duration);
+  const e = easeInOutCubic(camTween.t);
+  const q = new THREE.Quaternion().setFromUnitVectors(camTween.fromDir, camTween.toDir);
+  const step = new THREE.Quaternion().slerp(q, e); // identity -> q
+  const dir = camTween.fromDir.clone().applyQuaternion(step);
+  camera.position.copy(dir.multiplyScalar(THREE.MathUtils.lerp(camTween.fromDist, camTween.toDist, e)));
+  camera.lookAt(0, 0, 0);
+  if (camTween.t >= 1) {
+    camTween.active = false;
+    controls.enabled = true;
+    lastInteraction = performance.now();
+  }
+}
+
+/* Информационная панель */
+const panel = document.getElementById('panel');
+const flagImg = document.getElementById('panel-flag');
+
+function openPanel(c) {
+  const u = c.userData;
+  document.getElementById('panel-name').textContent = u.name;
+  document.getElementById('panel-official').textContent = u.official || '';
+  document.getElementById('f-capital').textContent = u.capital || '—';
+  document.getElementById('f-population').textContent =
+    u.population ? `${u.population.toLocaleString('ru-RU')} чел.` : '—';
+  document.getElementById('f-languages').textContent = u.languages || '—';
+  document.getElementById('f-area').textContent =
+    u.area ? `${Math.round(u.area).toLocaleString('ru-RU')} км²` : '—';
+  if (u.cca2) {
+    flagImg.style.display = 'block';
+    flagImg.src = `https://flagcdn.com/w320/${u.cca2.toLowerCase()}.png`;
+  } else {
+    flagImg.style.display = 'none';
+  }
+  panel.classList.add('open');
+}
+
+function closePanel() {
+  panel.classList.remove('open');
+  selected = null;
+  redrawHighlight();
+}
+document.getElementById('panel-close').addEventListener('click', closePanel);
+
+/* Указательные события: наведение (мышь) + клик/тап (мышь и тач) */
+let downX = 0, downY = 0, downTime = 0;
+
+renderer.domElement.addEventListener('pointermove', e => {
+  if (e.pointerType === 'touch' || camTween.active) return;
+  const c = pickCountry(e.clientX, e.clientY);
+  if (c !== hovered) {
+    hovered = c;
+    redrawHighlight();
+    renderer.domElement.style.cursor = c ? 'pointer' : 'grab';
+  }
+  updateTooltip(c, e.clientX, e.clientY);
+  if (!c) lastInteraction = performance.now();
+});
+
+renderer.domElement.addEventListener('pointerdown', e => {
+  downX = e.clientX; downY = e.clientY; downTime = performance.now();
+  lastInteraction = downTime;
+});
+
+renderer.domElement.addEventListener('pointerup', e => {
+  lastInteraction = performance.now();
+  const moved = Math.hypot(e.clientX - downX, e.clientY - downY);
+  if (moved > 6 || performance.now() - downTime > 450 || camTween.active) return;
+
+  const c = pickCountry(e.clientX, e.clientY);
+  if (c) {
+    selected = c;
+    redrawHighlight();
+    openPanel(c);
+    flyTo(c.userData.centroid);
+    tooltip.classList.remove('visible');
+  } else if (selected) {
+    closePanel();
+  }
+});
+
+/* =====================================================================
+   ЦИКЛ АНИМАЦИИ: автовращение, обновление подписей, рендер
+   ===================================================================== */
+const clock = new THREE.Clock();
+const cameraDir = new THREE.Vector3();
+
+function updateLabels() {
+  const dist = camera.position.length();
+  const zoomK = dist / 3.1; // подписи сохраняют примерно постоянный размер на экране
+  // При отдалении показываем только крупные страны, при приближении — все больше
+  const minArea = 15000 + (dist - controls.minDistance) / (controls.maxDistance - controls.minDistance) * 420000;
+  cameraDir.copy(camera.position).normalize();
+
+  for (const sprite of labels) {
+    const u = sprite.userData;
+    const isHot = u.country === hovered || u.country === selected;
+    const byArea = u.country.userData.area >= minArea;
+    // Видимость: размер страны, а также сторона глобуса относительно камеры
+    let opacity = 0;
+    if (byArea || isHot) {
+      const facing = u.dir.dot(cameraDir);
+      opacity = THREE.MathUtils.clamp((facing - 0.12) / 0.22, 0, 1);
+      if (isHot) opacity = Math.max(opacity, facing > 0 ? 0.95 : 0);
+    }
+    sprite.material.opacity = opacity * 0.95;
+    sprite.visible = opacity > 0.02;
+    if (sprite.visible) {
+      const s = u.baseScale * zoomK;
+      sprite.scale.set(s * u.aspect, s, 1);
+    }
+  }
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+
+  // Автовращение: только в режиме ожидания и без выбранной страны
+  controls.autoRotate = !selected && !camTween.active && (performance.now() - lastInteraction > 3000);
+
+  updateCamTween(dt);
+  controls.update();
+  updateLabels();
+  renderer.render(scene, camera);
+}
+
+/* Адаптивность: пересчёт камеры и рендера при изменении окна */
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+/* =====================================================================
+   СТАРТ
+   ===================================================================== */
+const loaderEl = document.getElementById('loader');
+const loaderText = document.getElementById('loader-text');
+
+loadData()
+  .then(() => {
+    loaderEl.classList.add('hidden');
+    lastInteraction = performance.now();
+    animate();
+  })
+  .catch(err => {
+    console.error(err);
+    loaderText.textContent = 'Не удалось загрузить данные о странах. Проверьте подключение к интернету и обновите страницу.';
+    loaderEl.querySelector('.spinner').style.display = 'none';
+  });
+</script>
+</body>
+</html>
